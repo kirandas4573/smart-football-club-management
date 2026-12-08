@@ -44,9 +44,16 @@ def init_db():
         name TEXT NOT NULL,
         position TEXT NOT NULL,
         age INTEGER NOT NULL,
+        password TEXT DEFAULT 'player123',
         fitness_status TEXT DEFAULT 'Fit',
         face_encoding TEXT
     )""")
+
+    # Add password column if upgrading from older DB
+    try:
+        cur.execute("ALTER TABLE players ADD COLUMN password TEXT DEFAULT 'player123'")
+    except sqlite3.OperationalError:
+        pass
 
     cur.execute("""
     CREATE TABLE IF NOT EXISTS training_sessions (
@@ -138,14 +145,14 @@ def init_db():
     cur.execute("SELECT COUNT(*) FROM players")
     if cur.fetchone()[0] == 0:
         sample_players = [
-            (10, "Arjun Nair", "FWD", 22, "Fit", None),
-            (7, "Rahul Menon", "MID", 21, "Fit", None),
-            (4, "Vishnu Das", "DEF", 23, "Recovering", None),
-            (1, "Kiran Varma", "GK", 22, "Fit", None),
-            (9, "Siddharth K", "FWD", 20, "Fit", None)
+            (10, "Arjun Nair", "FWD", 22, "player123", "Fit", None),
+            (7, "Rahul Menon", "MID", 21, "player123", "Fit", None),
+            (4, "Vishnu Das", "DEF", 23, "player123", "Recovering", None),
+            (1, "Kiran Varma", "GK", 22, "player123", "Fit", None),
+            (9, "Siddharth K", "FWD", 20, "player123", "Fit", None)
         ]
         cur.executemany(
-            "INSERT INTO players (jersey_no, name, position, age, fitness_status, face_encoding) VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO players (jersey_no, name, position, age, password, fitness_status, face_encoding) VALUES (?, ?, ?, ?, ?, ?, ?)",
             sample_players
         )
         cur.execute("INSERT INTO training_sessions (title, session_date, duration_mins, focus_area) VALUES ('Morning Tactical & Passing', ?, 90, 'Ball Control & Pressing')", (str(date.today()),))
@@ -174,6 +181,7 @@ def init_db():
         t_id = cur.lastrowid
         for t in ["KMM United FC", "Aluva Strikers", "Kochi Rovers", "Thrissur Royals"]:
             cur.execute("INSERT INTO tournament_teams (tournament_id, team_name) VALUES (?, ?)", (t_id, t))
+        cur.execute("INSERT INTO matches (tournament_id, team_a, team_b, match_date, score_a, score_b, status) VALUES (?, 'KMM United FC', 'Kochi Rovers', '2026-12-01', 3, 1, 'Completed')", (t_id,))
         cur.execute("INSERT INTO matches (tournament_id, team_a, team_b, match_date, status) VALUES (?, 'KMM United FC', 'Aluva Strikers', ?, 'Scheduled')", (t_id, str(date.today())))
 
     conn.commit()
@@ -226,14 +234,85 @@ def cosine_similarity(vec1, vec2):
 # 3. API ENDPOINTS
 # ==========================================
 
+@app.get("/api/public/overview")
+def public_overview():
+    conn = get_db()
+    players = [dict(r) for r in conn.execute(
+        "SELECT id, jersey_no, name, position, age, fitness_status FROM players ORDER BY jersey_no"
+    ).fetchall()]
+    prev_matches = [dict(r) for r in conn.execute(
+        """SELECT m.*, t.name as tournament_name FROM matches m
+           LEFT JOIN tournaments t ON m.tournament_id = t.id
+           WHERE m.status = 'Completed' ORDER BY m.match_date DESC"""
+    ).fetchall()]
+    upcoming_matches = [dict(r) for r in conn.execute(
+        """SELECT m.*, t.name as tournament_name FROM matches m
+           LEFT JOIN tournaments t ON m.tournament_id = t.id
+           WHERE m.status != 'Completed' ORDER BY m.match_date ASC"""
+    ).fetchall()]
+    conn.close()
+    return {
+        "total_players": len(players),
+        "players": players,
+        "previous_matches": prev_matches,
+        "upcoming_matches": upcoming_matches
+    }
+
 @app.post("/api/login")
 def login(username: str = Form(...), password: str = Form(...)):
     conn = get_db()
     user = conn.execute("SELECT * FROM users WHERE username=? AND password=?", (username, password)).fetchone()
     conn.close()
     if not user:
-        raise HTTPException(status_code=401, detail="Invalid credentials")
+        raise HTTPException(status_code=401, detail="Invalid Admin/Coach credentials")
     return {"status": "ok", "username": user["username"], "role": user["role"]}
+
+@app.post("/api/player-login")
+def player_login(jersey_no: int = Form(...), password: str = Form(...)):
+    conn = get_db()
+    player = conn.execute("SELECT * FROM players WHERE jersey_no=? AND password=?", (jersey_no, password)).fetchone()
+    conn.close()
+    if not player:
+        raise HTTPException(status_code=401, detail="Invalid Jersey Number or Password")
+    return {"status": "ok", "player_id": player["id"], "jersey_no": player["jersey_no"], "name": player["name"]}
+
+@app.get("/api/players/{player_id}/dashboard")
+def get_player_dashboard(player_id: int):
+    conn = get_db()
+    p = conn.execute("SELECT id, jersey_no, name, position, age, fitness_status FROM players WHERE id=?", (player_id,)).fetchone()
+    if not p:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Player not found")
+
+    total_sessions = max(conn.execute("SELECT COUNT(DISTINCT att_date || session_type) FROM attendance").fetchone()[0], 1)
+    present_days = conn.execute("SELECT COUNT(*) FROM attendance WHERE player_id=? AND status='Present'", (player_id,)).fetchone()[0]
+    att_pct = round((present_days / total_sessions) * 100, 1)
+    att_logs = [dict(r) for r in conn.execute("SELECT session_type, att_date, att_time, status FROM attendance WHERE player_id=? ORDER BY att_date DESC", (player_id,)).fetchall()]
+
+    stats = conn.execute("""
+        SELECT COUNT(*) as matches, COALESCE(SUM(goals),0) as goals, COALESCE(SUM(assists),0) as assists,
+               COALESCE(SUM(yellow_cards),0) as yellow_cards, COALESCE(SUM(red_cards),0) as red_cards,
+               COALESCE(SUM(clean_sheet),0) as clean_sheets
+        FROM performance_stats WHERE player_id=?
+    """, (player_id,)).fetchone()
+    match_history = [dict(r) for r in conn.execute("SELECT * FROM performance_stats WHERE player_id=? ORDER BY id DESC", (player_id,)).fetchall()]
+
+    fitness = [dict(r) for r in conn.execute("SELECT * FROM fitness_records WHERE player_id=? ORDER BY id DESC", (player_id,)).fetchall()]
+    latest_fit = fitness[0] if fitness else {"stamina_score": 80, "sprint_speed": 30.0, "injury_type": "None", "recovery_status": p["fitness_status"], "notes": "No recent notes"}
+
+    rating = round(min(max(6.0 + stats["goals"]*1.2 + stats["assists"]*0.9 + stats["clean_sheets"]*1.0 - stats["yellow_cards"]*0.3 - stats["red_cards"]*1.2, 1.0), 10.0), 2)
+    conn.close()
+
+    return {
+        "player": dict(p),
+        "attendance": {"present_days": present_days, "total_sessions": total_sessions, "percentage": att_pct, "logs": att_logs},
+        "performance": {
+            "matches": stats["matches"], "goals": stats["goals"], "assists": stats["assists"],
+            "yellow_cards": stats["yellow_cards"], "red_cards": stats["red_cards"], "clean_sheets": stats["clean_sheets"],
+            "rating": rating, "history": match_history
+        },
+        "fitness": {"latest": latest_fit, "history": fitness}
+    }
 
 @app.get("/api/players")
 def list_players():
@@ -248,6 +327,7 @@ async def register_player(
     name: str = Form(...),
     position: str = Form(...),
     age: int = Form(...),
+    password: str = Form("player123"),
     face_image: Optional[UploadFile] = File(None)
 ):
     encoding_json = None
@@ -261,15 +341,15 @@ async def register_player(
     conn = get_db()
     try:
         conn.execute(
-            "INSERT INTO players (jersey_no, name, position, age, face_encoding) VALUES (?, ?, ?, ?, ?)",
-            (jersey_no, name, position, age, encoding_json)
+            "INSERT INTO players (jersey_no, name, position, age, password, face_encoding) VALUES (?, ?, ?, ?, ?, ?)",
+            (jersey_no, name, position, age, password, encoding_json)
         )
         conn.commit()
     except sqlite3.IntegrityError:
         conn.close()
         raise HTTPException(status_code=400, detail="Jersey number already registered.")
     conn.close()
-    return {"status": "ok", "message": f"Player {name} (#{jersey_no}) registered successfully."}
+    return {"status": "ok", "message": f"Player {name} (#{jersey_no}) registered successfully! Login with Jersey #{jersey_no}."}
 
 @app.post("/api/players/{player_id}/enroll-face")
 async def update_player_face(player_id: int, face_data_url: str = Form(...)):
@@ -360,9 +440,7 @@ def attendance_report(month: Optional[str] = None, att_date: Optional[str] = Non
     query += " ORDER BY a.att_date DESC, a.att_time DESC"
 
     logs = [dict(r) for r in conn.execute(query, params).fetchall()]
-
-    total_sessions = conn.execute("SELECT COUNT(DISTINCT att_date || session_type) FROM attendance").fetchone()[0]
-    total_sessions = max(total_sessions, 1)
+    total_sessions = max(conn.execute("SELECT COUNT(DISTINCT att_date || session_type) FROM attendance").fetchone()[0], 1)
 
     players = conn.execute("SELECT id, jersey_no, name, position FROM players ORDER BY jersey_no").fetchall()
     summary = []
@@ -455,7 +533,7 @@ def add_performance(
 def get_rankings():
     conn = get_db()
     rows = conn.execute("""
-        SELECT p.id, p.jersey_no, p.name, p.position,
+        SELECT p.id, p.jersey_no, p.name, p.position, p.fitness_status,
                COUNT(s.id) as matches_played,
                COALESCE(SUM(s.goals), 0) as goals,
                COALESCE(SUM(s.assists), 0) as assists,
@@ -485,10 +563,8 @@ def get_rankings():
     overall = sorted(players_data, key=lambda x: x["overall_score"], reverse=True)
     top_scorer = max(players_data, key=lambda x: x["goals"], default=None)
     most_assists = max(players_data, key=lambda x: x["assists"], default=None)
-
     gks = [p for p in players_data if p["position"] == "GK"]
     best_gk = max(gks, key=lambda x: (x["clean_sheets"], x["overall_score"]), default=None)
-
     defs = [p for p in players_data if p["position"] == "DEF"]
     best_def = max(defs, key=lambda x: (x["clean_sheets"], -x["yellow_cards"], x["overall_score"]), default=None)
 
@@ -581,7 +657,6 @@ def update_match_result(mid: int, score_a: int = Form(...), score_b: int = Form(
 
     tid = match["tournament_id"]
     ta, tb = match["team_a"], match["team_b"]
-
     conn.execute("UPDATE matches SET score_a=?, score_b=?, status='Completed' WHERE id=?", (score_a, score_b, mid))
 
     pts_a = 3 if score_a > score_b else (1 if score_a == score_b else 0)
@@ -589,25 +664,13 @@ def update_match_result(mid: int, score_a: int = Form(...), score_b: int = Form(
 
     conn.execute("""
         UPDATE tournament_teams
-        SET played = played + 1,
-            won = won + ?,
-            drawn = drawn + ?,
-            lost = lost + ?,
-            gf = gf + ?,
-            ga = ga + ?,
-            points = points + ?
+        SET played = played + 1, won = won + ?, drawn = drawn + ?, lost = lost + ?, gf = gf + ?, ga = ga + ?, points = points + ?
         WHERE tournament_id=? AND team_name=?
     """, (1 if score_a > score_b else 0, 1 if score_a == score_b else 0, 1 if score_a < score_b else 0, score_a, score_b, pts_a, tid, ta))
 
     conn.execute("""
         UPDATE tournament_teams
-        SET played = played + 1,
-            won = won + ?,
-            drawn = drawn + ?,
-            lost = lost + ?,
-            gf = gf + ?,
-            ga = ga + ?,
-            points = points + ?
+        SET played = played + 1, won = won + ?, drawn = drawn + ?, lost = lost + ?, gf = gf + ?, ga = ga + ?, points = points + ?
         WHERE tournament_id=? AND team_name=?
     """, (1 if score_b > score_a else 0, 1 if score_a == score_b else 0, 1 if score_b < score_a else 0, score_b, score_a, pts_b, tid, tb))
 
@@ -675,7 +738,7 @@ def predict_player_performance():
     return sorted(predictions, key=lambda x: x["predicted_match_rating"], reverse=True)
 
 # ==========================================
-# 4. INTEGRATED FRONTEND (HTML/CSS/JS)
+# 4. INTEGRATED FRONTEND (PUBLIC HOME + 3-DOT MENU + PORTALS)
 # ==========================================
 HTML_PAGE = """
 <!DOCTYPE html>
@@ -691,277 +754,526 @@ HTML_PAGE = """
   }
   * { box-sizing: border-box; font-family: 'Segoe UI', system-ui, sans-serif; }
   body { margin: 0; background: var(--bg); color: var(--text); }
-  header { background: #020617; padding: 14px 24px; display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border); }
-  header h1 { margin: 0; font-size: 1.25rem; color: var(--accent); }
-  nav { display: flex; gap: 8px; flex-wrap: wrap; background: #1e293b; padding: 10px 24px; border-bottom: 1px solid var(--border); }
-  nav button { background: transparent; color: var(--text); border: 1px solid var(--border); padding: 8px 14px; border-radius: 6px; cursor: pointer; font-weight: 600; }
-  nav button.active, nav button:hover { background: var(--accent); color: #020617; border-color: var(--accent); }
+  header { background: #020617; padding: 14px 24px; display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 100; }
+  header h1 { margin: 0; font-size: 1.2rem; color: var(--accent); cursor: pointer; }
+  .menu-wrapper { position: relative; display: flex; align-items: center; gap: 12px; }
+  .three-dots-btn {
+    background: #1e293b; color: var(--text); border: 1px solid var(--border);
+    width: 40px; height: 40px; border-radius: 50%; font-size: 1.4rem;
+    cursor: pointer; display: flex; align-items: center; justify-content: center;
+  }
+  .three-dots-btn:hover { border-color: var(--accent); color: var(--accent); }
+  .dropdown-menu {
+    display: none; position: absolute; right: 0; top: 48px; width: 230px;
+    background: #1e293b; border: 1px solid var(--border); border-radius: 10px;
+    box-shadow: 0 10px 25px rgba(0,0,0,0.6); overflow: hidden; z-index: 200;
+  }
+  .dropdown-menu.show { display: block; }
+  .dropdown-menu button {
+    width: 100%; background: transparent; color: var(--text); border: none;
+    padding: 12px 16px; text-align: left; font-size: 0.92rem; cursor: pointer;
+    border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 8px;
+  }
+  .dropdown-menu button:last-child { border-bottom: none; }
+  .dropdown-menu button:hover { background: var(--accent); color: #020617; font-weight: 600; }
+
+  nav.admin-nav { display: flex; gap: 8px; flex-wrap: wrap; background: #1e293b; padding: 10px 24px; border-bottom: 1px solid var(--border); }
+  nav.admin-nav button { background: transparent; color: var(--text); border: 1px solid var(--border); padding: 8px 14px; border-radius: 6px; cursor: pointer; font-weight: 600; }
+  nav.admin-nav button.active, nav.admin-nav button:hover { background: var(--accent); color: #020617; border-color: var(--accent); }
+
   .container { max-width: 1200px; margin: 24px auto; padding: 0 16px; }
+  .view-portal { display: none; }
+  .view-portal.active { display: block; }
   .section { display: none; }
   .section.active { display: block; }
   .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; margin-bottom: 20px; }
   .card { background: var(--card); padding: 18px; border-radius: 10px; border: 1px solid var(--border); }
   .card h3 { margin-top: 0; color: var(--accent); font-size: 1.05rem; }
+  .stat-big { font-size: 2.2rem; font-weight: 800; color: #fff; margin: 6px 0; }
   input, select, button.btn { width: 100%; padding: 9px 12px; margin: 6px 0 12px; border-radius: 6px; border: 1px solid var(--border); background: #0f172a; color: var(--text); }
   button.btn { background: var(--accent); color: #020617; font-weight: bold; border: none; cursor: pointer; }
   button.btn:hover { background: var(--accent-hover); }
   table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 0.9rem; }
   th, td { padding: 10px; text-align: left; border-bottom: 1px solid var(--border); }
   th { background: #0f172a; color: var(--accent); }
-  .badge { padding: 3px 8px; border-radius: 12px; font-size: 0.78rem; font-weight: bold; }
+  .badge { padding: 3px 9px; border-radius: 12px; font-size: 0.78rem; font-weight: bold; }
   .fit { background: #065f46; color: #6ee7b7; }
   .rec { background: #78350f; color: #fcd34d; }
   .inj { background: #7f1d1d; color: #fca5a5; }
+  .match-box { background: #0f172a; border: 1px solid var(--border); border-radius: 8px; padding: 12px; margin-bottom: 10px; display: flex; justify-content: space-between; align-items: center; }
   video, canvas { width: 100%; max-width: 420px; border-radius: 8px; border: 2px solid var(--accent); background: #000; }
-  #loginOverlay { position: fixed; inset: 0; background: rgba(2,6,23,0.96); display: flex; align-items: center; justify-content: center; z-index: 999; }
+  .modal-overlay { display: none; position: fixed; inset: 0; background: rgba(2,6,23,0.92); align-items: center; justify-content: center; z-index: 500; }
+  .modal-overlay.show { display: flex; }
 </style>
 </head>
 <body>
 
-<div id="loginOverlay">
+<header>
+  <h1 onclick="switchPortal('publicPortal')">⚽ SMART FOOTBALL CLUB</h1>
+  <div class="menu-wrapper">
+    <span id="activeUserLabel" class="badge fit">Club Overview</span>
+    <button class="three-dots-btn" onclick="toggleMenu()" title="Menu">⋮</button>
+    <div id="sideDropdown" class="dropdown-menu">
+      <button onclick="switchPortal('publicPortal')">🏠 Home (Matches & Squad)</button>
+      <button onclick="openModal('adminLoginModal')">🛡️ Admin / Coach Login</button>
+      <button onclick="switchPortal('publicPlayersView')">👥 All Players List</button>
+      <button onclick="openModal('playerLoginModal')">🏃 Player Login</button>
+      <button onclick="openModal('newPlayerModal')">➕ New Player Registration</button>
+    </div>
+  </div>
+</header>
+
+<!-- ==================== MODALS ==================== -->
+<div id="adminLoginModal" class="modal-overlay">
   <div class="card" style="width: 360px;">
-    <h2 style="color:var(--accent); text-align:center;">âš½ Smart Football Club</h2>
-    <p style="color:var(--muted); text-align:center; font-size:0.85rem;">AI Attendance & Performance Analytics</p>
-    <input id="loginUser" placeholder="Username (admin)" value="admin">
-    <input id="loginPass" type="password" placeholder="Password (admin123)" value="admin123">
-    <button class="btn" onclick="doLogin()">Login to Dashboard</button>
-    <div id="loginErr" style="color:var(--danger); font-size:0.85rem;"></div>
+    <h3>🛡️ Admin / Coach Login</h3>
+    <input id="adminUser" placeholder="Username (admin)" value="admin">
+    <input id="adminPass" type="password" placeholder="Password (admin123)" value="admin123">
+    <button class="btn" onclick="doAdminLogin()">Login as Coach / Admin</button>
+    <button class="btn" style="background:#334155; color:#fff;" onclick="closeModals()">Cancel</button>
+    <div id="adminLoginErr" style="color:var(--danger); font-size:0.85rem;"></div>
   </div>
 </div>
 
-<header>
-  <h1>âš½ SMART FOOTBALL CLUB MANAGEMENT SYSTEM</h1>
-  <div><span id="userRoleBadge" class="badge fit">Head Coach</span></div>
-</header>
+<div id="playerLoginModal" class="modal-overlay">
+  <div class="card" style="width: 360px;">
+    <h3>🏃 Player Portal Login</h3>
+    <p style="color:var(--muted); font-size:0.82rem;">Enter your Jersey Number and Password (default: player123)</p>
+    <input type="number" id="pLoginJersey" placeholder="Jersey Number (e.g., 10)">
+    <input type="password" id="pLoginPass" placeholder="Password" value="player123">
+    <button class="btn" onclick="doPlayerLogin()">View My Stats & Attendance</button>
+    <button class="btn" style="background:#334155; color:#fff;" onclick="closeModals()">Cancel</button>
+    <div id="playerLoginErr" style="color:var(--danger); font-size:0.85rem;"></div>
+  </div>
+</div>
 
-<nav>
-  <button class="active" onclick="showTab('attTab', this)">1. Face Attendance</button>
-  <button onclick="showTab('repTab', this)">2. Attendance Reports</button>
-  <button onclick="showTab('perfTab', this)">3. Performance & Rankings</button>
-  <button onclick="showTab('trainTab', this)">4. Training Sessions</button>
-  <button onclick="showTab('fitTab', this)">5. Fitness & Injury</button>
-  <button onclick="showTab('tourTab', this)">6. Tournaments</button>
-  <button onclick="showTab('aiTab', this)">7. AI Prediction</button>
-  <button onclick="showTab('regTab', this)">+ Register Player</button>
-</nav>
+<div id="newPlayerModal" class="modal-overlay">
+  <div class="card" style="width: 380px;">
+    <h3>➕ New Player Registration</h3>
+    <input type="number" id="regNewJersey" placeholder="Jersey Number">
+    <input id="regNewName" placeholder="Player Full Name">
+    <select id="regNewPos">
+      <option value="FWD">Forward (FWD)</option>
+      <option value="MID">Midfielder (MID)</option>
+      <option value="DEF">Defender (DEF)</option>
+      <option value="GK">Goalkeeper (GK)</option>
+    </select>
+    <input type="number" id="regNewAge" placeholder="Age" value="21">
+    <input type="password" id="regNewPass" placeholder="Create Login Password" value="player123">
+    <button class="btn" onclick="registerNewPlayer()">Register Player</button>
+    <button class="btn" style="background:#334155; color:#fff;" onclick="closeModals()">Close</button>
+    <div id="regNewMsg" style="margin-top:8px; font-size:0.85rem; color:var(--accent);"></div>
+  </div>
+</div>
 
-<div class="container">
-
-  <!-- 1. FACE RECOGNITION ATTENDANCE -->
-  <div id="attTab" class="section active">
+<!-- ==================== 1. PUBLIC HOME PORTAL (FIRST SCREEN) ==================== -->
+<div id="publicPortal" class="view-portal active">
+  <div class="container">
+    <!-- Top Summary Cards -->
     <div class="grid">
       <div class="card">
-        <h3>ðŸ“· Live Face Recognition Scanner</h3>
-        <video id="video" autoplay playsinline></video>
-        <canvas id="canvas" style="display:none;"></canvas>
-        <label>Session Type</label>
-        <select id="attSessionType">
-          <option value="Training">Training Session</option>
-          <option value="Match">Match Day</option>
-        </select>
-        <label>Link Training Schedule (Optional)</label>
-        <select id="attSessionId"><option value="">-- General Session --</option></select>
-        <button class="btn" onclick="startCamera()">Start Webcam</button>
-        <button class="btn" style="background:#38bdf8;" onclick="captureAttendance()">Scan & Mark Attendance</button>
-        <div id="scanResult" style="margin-top:10px; font-weight:bold;"></div>
+        <h3>👥 Total Squad Players</h3>
+        <div class="stat-big" id="pubTotalPlayers">0</div>
+        <div style="color:var(--muted); font-size:0.85rem;">Active Registered Footballers</div>
       </div>
-
       <div class="card">
-        <h3>Enroll / Update Player Face Biometrics</h3>
-        <p style="color:var(--muted); font-size:0.85rem;">Select a player and capture their face directly from the live webcam above.</p>
-        <select id="enrollPlayerSelect"></select>
-        <button class="btn" onclick="enrollSelectedPlayerFace()">Capture & Save Face Profile</button>
-        <div id="enrollResult" style="margin-top:10px; font-weight:bold;"></div>
+        <h3>🏁 Previous Matches</h3>
+        <div class="stat-big" id="pubPrevCount">0</div>
+        <div style="color:var(--muted); font-size:0.85rem;">Completed Fixtures</div>
+      </div>
+      <div class="card">
+        <h3>📅 Upcoming Matches</h3>
+        <div class="stat-big" id="pubUpCount">0</div>
+        <div style="color:var(--muted); font-size:0.85rem;">Scheduled Fixtures</div>
       </div>
     </div>
-  </div>
 
-  <!-- 2. AUTOMATIC ATTENDANCE REPORTS -->
-  <div id="repTab" class="section">
+    <!-- Previous & Upcoming Matches Side-by-Side -->
+    <div class="grid">
+      <div class="card">
+        <h3>🏆 Previous Match Results</h3>
+        <div id="pubPrevMatchesList"><p style="color:var(--muted);">Loading...</p></div>
+      </div>
+      <div class="card">
+        <h3>⏳ Upcoming Matches</h3>
+        <div id="pubUpMatchesList"><p style="color:var(--muted);">Loading...</p></div>
+      </div>
+    </div>
+
+    <!-- Squad Roster (Players Names & Details) -->
     <div class="card">
-      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
-        <h3>ðŸ“Š Player Attendance Summary & Percentage</h3>
-        <a href="/api/attendance/export-csv" class="badge fit" style="text-decoration:none; padding:8px 14px;">â¬‡ Export CSV Report</a>
-      </div>
+      <h3>📋 Club Players Roster (Names & Positions)</h3>
       <table>
-        <thead><tr><th>Jersey</th><th>Player</th><th>Pos</th><th>Present</th><th>Absent</th><th>Total</th><th>Attendance %</th></tr></thead>
-        <tbody id="attSummaryBody"></tbody>
-      </table>
-    </div>
-    <div class="card" style="margin-top:16px;">
-      <h3>Daily / Monthly Attendance Logs</h3>
-      <div style="display:flex; gap:10px; max-width:500px;">
-        <input type="date" id="filterDate" onchange="loadAttendanceReport()">
-        <input type="month" id="filterMonth" onchange="loadAttendanceReport()">
-      </div>
-      <table>
-        <thead><tr><th>Jersey</th><th>Name</th><th>Type</th><th>Date</th><th>Time</th><th>Status</th></tr></thead>
-        <tbody id="attLogsBody"></tbody>
+        <thead><tr><th>Jersey #</th><th>Player Name</th><th>Position</th><th>Age</th><th>Fitness Status</th></tr></thead>
+        <tbody id="pubPlayersTable"></tbody>
       </table>
     </div>
   </div>
+</div>
 
-  <!-- 3. PLAYER PERFORMANCE & AUTO RANKINGS -->
-  <div id="perfTab" class="section">
-    <div class="grid" id="awardsGrid"></div>
+<!-- ==================== 2. PLAYER PERSONAL DASHBOARD ==================== -->
+<div id="playerPortal" class="view-portal">
+  <div class="container">
+    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:16px;">
+      <h2 id="pDashHeader" style="margin:0; color:var(--accent);">Player Dashboard</h2>
+      <button class="btn" style="width:auto; background:#334155; color:#fff;" onclick="switchPortal('publicPortal')">Logout</button>
+    </div>
+
     <div class="grid">
       <div class="card">
-        <h3>Record Match Performance</h3>
-        <select id="perfPlayerId"></select>
-        <input id="perfMatch" placeholder="Match Name (e.g., District Cup Final)">
-        <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
-          <input type="number" id="perfGoals" placeholder="Goals" value="0">
-          <input type="number" id="perfAssists" placeholder="Assists" value="0">
-          <input type="number" id="perfYellow" placeholder="Yellow Cards" value="0">
-          <input type="number" id="perfRed" placeholder="Red Cards" value="0">
+        <h3>📅 Days Attended (Attendance)</h3>
+        <div class="stat-big" id="pDashAttDays">0 / 0</div>
+        <div id="pDashAttPct" class="badge fit">0%</div>
+      </div>
+      <div class="card">
+        <h3>🏥 Current Fitness & Injury Status</h3>
+        <div class="stat-big" id="pDashFitStatus">Fit</div>
+        <div id="pDashFitDetail" style="color:var(--muted); font-size:0.85rem;">Stamina & Sprint</div>
+      </div>
+      <div class="card">
+        <h3>⚽ Match Performance & Rating</h3>
+        <div class="stat-big" id="pDashRating">0.0 / 10</div>
+        <div id="pDashGoalsAssists" style="color:var(--muted); font-size:0.85rem;">Goals & Assists</div>
+      </div>
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <h3>Match Performance History</h3>
+        <table>
+          <thead><tr><th>Match</th><th>Goals</th><th>Assists</th><th>Cards (Y/R)</th><th>Clean Sheet</th></tr></thead>
+          <tbody id="pDashMatchBody"></tbody>
+        </table>
+      </div>
+      <div class="card">
+        <h3>Recent Attendance Log</h3>
+        <table>
+          <thead><tr><th>Session</th><th>Date</th><th>Time</th><th>Status</th></tr></thead>
+          <tbody id="pDashAttBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ==================== 3. ADMIN / COACH PORTAL ==================== -->
+<div id="adminPortal" class="view-portal">
+  <nav class="admin-nav">
+    <button class="active" onclick="showAdminTab('attTab', this)">1. Face Attendance</button>
+    <button onclick="showAdminTab('repTab', this)">2. Player Attendance & Status</button>
+    <button onclick="showAdminTab('perfTab', this)">3. Performance & Rankings</button>
+    <button onclick="showAdminTab('trainTab', this)">4. Training Sessions</button>
+    <button onclick="showAdminTab('fitTab', this)">5. Fitness & Injury</button>
+    <button onclick="showAdminTab('tourTab', this)">6. Matches & Tournaments</button>
+    <button onclick="showAdminTab('aiTab', this)">7. AI Prediction</button>
+    <button style="margin-left:auto; background:#7f1d1d;" onclick="switchPortal('publicPortal')">Exit Admin</button>
+  </nav>
+
+  <div class="container">
+    <!-- 1. FACE RECOGNITION ATTENDANCE -->
+    <div id="attTab" class="section active">
+      <div class="grid">
+        <div class="card">
+          <h3>📷 Live Face Recognition Attendance</h3>
+          <video id="video" autoplay playsinline></video>
+          <canvas id="canvas" style="display:none;"></canvas>
+          <label>Session Type</label>
+          <select id="attSessionType">
+            <option value="Training">Training Session</option>
+            <option value="Match">Match Day</option>
+          </select>
+          <label>Link Training Schedule</label>
+          <select id="attSessionId"><option value="">-- General Session --</option></select>
+          <button class="btn" onclick="startCamera()">Start Webcam</button>
+          <button class="btn" style="background:#38bdf8;" onclick="captureAttendance()">Scan & Mark Attendance</button>
+          <div id="scanResult" style="margin-top:10px; font-weight:bold;"></div>
         </div>
-        <select id="perfClean">
-          <option value="0">Clean Sheet: No</option>
-          <option value="1">Clean Sheet: Yes</option>
-        </select>
-        <button class="btn" onclick="submitPerformance()">Save Match Stats</button>
+
+        <div class="card">
+          <h3>Enroll / Update Player Face Biometrics</h3>
+          <p style="color:var(--muted); font-size:0.85rem;">Select a player and capture their face directly from the live webcam.</p>
+          <select id="enrollPlayerSelect"></select>
+          <button class="btn" onclick="enrollSelectedPlayerFace()">Capture & Save Face Profile</button>
+          <div id="enrollResult" style="margin-top:10px; font-weight:bold;"></div>
+        </div>
       </div>
-      <div class="card" style="grid-column: span 2;">
-        <h3>ðŸ† Overall Player Performance Ranking</h3>
+    </div>
+
+    <!-- 2. PLAYER ATTENDANCE & INDIVIDUAL TRACKING -->
+    <div id="repTab" class="section">
+      <div class="card" style="margin-bottom:16px;">
+        <h3>🔍 Coach Quick Player Inspector (Attendance, Fitness & Game Form)</h3>
+        <div style="display:flex; gap:10px; max-width:500px;">
+          <select id="coachInspectPlayer" onchange="inspectPlayerByCoach()"></select>
+        </div>
+        <div id="coachInspectCard" class="grid" style="margin-top:12px;"></div>
+      </div>
+
+      <div class="card">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
+          <h3>📊 All Players Attendance Summary (Days Present & Percentage)</h3>
+          <a href="/api/attendance/export-csv" class="badge fit" style="text-decoration:none; padding:8px 14px;">⬇ Export CSV</a>
+        </div>
         <table>
-          <thead><tr><th>Rank</th><th>Player</th><th>Pos</th><th>MP</th><th>Goals</th><th>Assists</th><th>CS</th><th>YC/RC</th><th>Rating</th></tr></thead>
-          <tbody id="rankingBody"></tbody>
+          <thead><tr><th>Jersey</th><th>Player</th><th>Pos</th><th>Days Present</th><th>Absent</th><th>Total</th><th>Attendance %</th></tr></thead>
+          <tbody id="attSummaryBody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- 3. PERFORMANCE & RANKINGS -->
+    <div id="perfTab" class="section">
+      <div class="grid" id="awardsGrid"></div>
+      <div class="grid">
+        <div class="card">
+          <h3>Record Match Performance</h3>
+          <select id="perfPlayerId"></select>
+          <input id="perfMatch" placeholder="Match Name (e.g., District Cup Final)">
+          <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
+            <input type="number" id="perfGoals" placeholder="Goals" value="0">
+            <input type="number" id="perfAssists" placeholder="Assists" value="0">
+            <input type="number" id="perfYellow" placeholder="Yellow Cards" value="0">
+            <input type="number" id="perfRed" placeholder="Red Cards" value="0">
+          </div>
+          <select id="perfClean">
+            <option value="0">Clean Sheet: No</option>
+            <option value="1">Clean Sheet: Yes</option>
+          </select>
+          <button class="btn" onclick="submitPerformance()">Save Match Stats</button>
+        </div>
+        <div class="card" style="grid-column: span 2;">
+          <h3>🏆 Overall Player Performance Ranking</h3>
+          <table>
+            <thead><tr><th>Rank</th><th>Player</th><th>Pos</th><th>MP</th><th>Goals</th><th>Assists</th><th>CS</th><th>YC/RC</th><th>Rating</th></tr></thead>
+            <tbody id="rankingBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- 4. TRAINING SESSIONS -->
+    <div id="trainTab" class="section">
+      <div class="grid">
+        <div class="card">
+          <h3>Schedule Training Session</h3>
+          <input id="trTitle" placeholder="Session Title">
+          <input type="date" id="trDate">
+          <input type="number" id="trDur" placeholder="Duration (Minutes)" value="90">
+          <input id="trFocus" placeholder="Focus Area">
+          <button class="btn" onclick="createTraining()">Create Schedule</button>
+        </div>
+        <div class="card" style="grid-column: span 2;">
+          <h3>Training Schedule & Participation</h3>
+          <table>
+            <thead><tr><th>Title</th><th>Date</th><th>Duration</th><th>Focus</th><th>Attendees</th></tr></thead>
+            <tbody id="trainingBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- 5. FITNESS & INJURY -->
+    <div id="fitTab" class="section">
+      <div class="grid">
+        <div class="card">
+          <h3>Log Fitness / Injury Assessment</h3>
+          <select id="fitPlayerId"></select>
+          <input type="number" id="fitStamina" placeholder="Stamina Score (1-100)" value="88">
+          <input type="number" step="0.1" id="fitSpeed" placeholder="Sprint Speed (km/h)" value="31.5">
+          <input id="fitInjury" placeholder="Injury Type (or None)" value="None">
+          <select id="fitStatus">
+            <option value="Fit">Fit</option>
+            <option value="Recovering">Recovering</option>
+            <option value="Injured">Injured</option>
+          </select>
+          <input id="fitNotes" placeholder="Medical Notes">
+          <button class="btn" onclick="saveFitness()">Update Medical Record</button>
+        </div>
+        <div class="card" style="grid-column: span 2;">
+          <h3>🏥 Squad Fitness & Injury History</h3>
+          <table>
+            <thead><tr><th>Player</th><th>Date</th><th>Stamina</th><th>Sprint</th><th>Injury</th><th>Status</th><th>Notes</th></tr></thead>
+            <tbody id="fitnessBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- 6. TOURNAMENTS -->
+    <div id="tourTab" class="section">
+      <div class="grid">
+        <div class="card">
+          <h3>Create Tournament</h3>
+          <input id="tName" placeholder="Tournament Name">
+          <input id="tSeason" placeholder="Season (2026)">
+          <button class="btn" onclick="createTournament()">Create Tournament</button>
+        </div>
+        <div class="card">
+          <h3>Register Team</h3>
+          <select id="regTourId"></select>
+          <input id="regTeamName" placeholder="Team Name">
+          <button class="btn" onclick="registerTeam()">Add Team</button>
+        </div>
+        <div class="card">
+          <h3>Schedule Match</h3>
+          <select id="schTourId"></select>
+          <input id="schTeamA" placeholder="Home Team">
+          <input id="schTeamB" placeholder="Away Team">
+          <input type="date" id="schDate">
+          <button class="btn" onclick="scheduleMatch()">Add Fixture</button>
+        </div>
+      </div>
+      <div id="tournamentContainer"></div>
+    </div>
+
+    <!-- 7. AI PREDICTION -->
+    <div id="aiTab" class="section">
+      <div class="card">
+        <h3>🤖 AI Match Readiness & Performance Prediction</h3>
+        <table>
+          <thead><tr><th>Jersey</th><th>Player</th><th>Pos</th><th>Status</th><th>Attendance %</th><th>Predicted Rating</th><th>Goal/Assist Prob.</th><th>Injury Risk</th></tr></thead>
+          <tbody id="aiPredBody"></tbody>
         </table>
       </div>
     </div>
   </div>
-
-  <!-- 4. TRAINING SESSION MANAGEMENT -->
-  <div id="trainTab" class="section">
-    <div class="grid">
-      <div class="card">
-        <h3>Schedule Training Session</h3>
-        <input id="trTitle" placeholder="Session Title (e.g., Set-Piece Drills)">
-        <input type="date" id="trDate">
-        <input type="number" id="trDur" placeholder="Duration (Minutes)" value="90">
-        <input id="trFocus" placeholder="Focus Area (Stamina / Finishing)">
-        <button class="btn" onclick="createTraining()">Create Schedule</button>
-      </div>
-      <div class="card" style="grid-column: span 2;">
-        <h3>Training Schedule & Participation</h3>
-        <table>
-          <thead><tr><th>Title</th><th>Date</th><th>Duration</th><th>Focus</th><th>Attendees</th></tr></thead>
-          <tbody id="trainingBody"></tbody>
-        </table>
-      </div>
-    </div>
-  </div>
-
-  <!-- 5. FITNESS & INJURY RECORDS -->
-  <div id="fitTab" class="section">
-    <div class="grid">
-      <div class="card">
-        <h3>Log Fitness / Injury Assessment</h3>
-        <select id="fitPlayerId"></select>
-        <input type="number" id="fitStamina" placeholder="Stamina Score (1-100)" value="88">
-        <input type="number" step="0.1" id="fitSpeed" placeholder="Top Sprint Speed (km/h)" value="31.5">
-        <input id="fitInjury" placeholder="Injury Type (or None)" value="None">
-        <select id="fitStatus">
-          <option value="Fit">Fit</option>
-          <option value="Recovering">Recovering</option>
-          <option value="Injured">Injured</option>
-        </select>
-        <input id="fitNotes" placeholder="Medical / Physio Notes">
-        <button class="btn" onclick="saveFitness()">Update Medical Record</button>
-      </div>
-      <div class="card" style="grid-column: span 2;">
-        <h3>ðŸ¥ Squad Fitness & Injury History</h3>
-        <table>
-          <thead><tr><th>Player</th><th>Date</th><th>Stamina</th><th>Sprint</th><th>Injury</th><th>Status</th><th>Notes</th></tr></thead>
-          <tbody id="fitnessBody"></tbody>
-        </table>
-      </div>
-    </div>
-  </div>
-
-  <!-- 6. MATCH & TOURNAMENT MANAGEMENT -->
-  <div id="tourTab" class="section">
-    <div class="grid">
-      <div class="card">
-        <h3>Create Tournament</h3>
-        <input id="tName" placeholder="Tournament Name">
-        <input id="tSeason" placeholder="Season (e.g., 2026)">
-        <button class="btn" onclick="createTournament()">Create Tournament</button>
-      </div>
-      <div class="card">
-        <h3>Register Team</h3>
-        <select id="regTourId"></select>
-        <input id="regTeamName" placeholder="Club / Team Name">
-        <button class="btn" onclick="registerTeam()">Add Team</button>
-      </div>
-      <div class="card">
-        <h3>Schedule Match</h3>
-        <select id="schTourId"></select>
-        <input id="schTeamA" placeholder="Home Team">
-        <input id="schTeamB" placeholder="Away Team">
-        <input type="date" id="schDate">
-        <button class="btn" onclick="scheduleMatch()">Add Fixture</button>
-      </div>
-    </div>
-    <div id="tournamentContainer"></div>
-  </div>
-
-  <!-- 7. AI-BASED PLAYER PERFORMANCE PREDICTION -->
-  <div id="aiTab" class="section">
-    <div class="card">
-      <h3>ðŸ¤– AI Match Readiness & Performance Prediction (Random Forest Model)</h3>
-      <p style="color:var(--muted); font-size:0.85rem;">Predicts upcoming fixture rating, goal/assist contribution probability, and fatigue/injury risk using training attendance, stamina, sprint metrics, and historical output.</p>
-      <table>
-        <thead><tr><th>Jersey</th><th>Player</th><th>Pos</th><th>Medical Status</th><th>Attendance %</th><th>Predicted Rating</th><th>Goal/Assist Prob.</th><th>Injury Risk</th></tr></thead>
-        <tbody id="aiPredBody"></tbody>
-      </table>
-    </div>
-  </div>
-
-  <!-- REGISTER PLAYER -->
-  <div id="regTab" class="section">
-    <div class="card" style="max-width:480px;">
-      <h3>Register New Squad Player</h3>
-      <input type="number" id="newJersey" placeholder="Jersey Number">
-      <input id="newName" placeholder="Full Name">
-      <select id="newPos">
-        <option value="FWD">Forward (FWD)</option>
-        <option value="MID">Midfielder (MID)</option>
-        <option value="DEF">Defender (DEF)</option>
-        <option value="GK">Goalkeeper (GK)</option>
-      </select>
-      <input type="number" id="newAge" placeholder="Age" value="21">
-      <button class="btn" onclick="registerPlayer()">Add Player to Squad</button>
-      <div id="regPlayerMsg" style="margin-top:8px;"></div>
-    </div>
-  </div>
-
 </div>
 
 <script>
 let stream = null;
 
-async function doLogin() {
-  const fd = new FormData();
-  fd.append("username", document.getElementById("loginUser").value);
-  fd.append("password", document.getElementById("loginPass").value);
-  const res = await fetch("/api/login", { method: "POST", body: fd });
-  if (res.ok) {
-    const data = await res.json();
-    document.getElementById("userRoleBadge").innerText = `${data.username} (${data.role})`;
-    document.getElementById("loginOverlay").style.display = "none";
-    refreshAll();
-  } else {
-    document.getElementById("loginErr").innerText = "Invalid username or password.";
+function toggleMenu() {
+  document.getElementById("sideDropdown").classList.toggle("show");
+}
+
+window.onclick = function(e) {
+  if (!e.target.matches('.three-dots-btn')) {
+    document.getElementById("sideDropdown").classList.remove("show");
   }
 }
 
-function showTab(id, btn) {
-  document.querySelectorAll(".section").forEach(s => s.classList.remove("active"));
-  document.querySelectorAll("nav button").forEach(b => b.classList.remove("active"));
+function openModal(id) {
+  closeModals();
+  document.getElementById(id).classList.add("show");
+}
+
+function closeModals() {
+  document.querySelectorAll(".modal-overlay").forEach(m => m.classList.remove("show"));
+}
+
+function switchPortal(portalId) {
+  closeModals();
+  if (portalId === 'publicPlayersView') {
+    portalId = 'publicPortal';
+    setTimeout(() => document.getElementById("pubPlayersTable").scrollIntoView({ behavior: "smooth" }), 100);
+  }
+  document.querySelectorAll(".view-portal").forEach(p => p.classList.remove("active"));
+  document.getElementById(portalId).classList.add("active");
+  if (portalId === 'publicPortal') {
+    document.getElementById("activeUserLabel").innerText = "Club Overview";
+    loadPublicOverview();
+  }
+}
+
+async function loadPublicOverview() {
+  const res = await fetch("/api/public/overview");
+  const data = await res.json();
+
+  document.getElementById("pubTotalPlayers").innerText = data.total_players;
+  document.getElementById("pubPrevCount").innerText = data.previous_matches.length;
+  document.getElementById("pubUpCount").innerText = data.upcoming_matches.length;
+
+  document.getElementById("pubPrevMatchesList").innerHTML = data.previous_matches.length
+    ? data.previous_matches.map(m => `
+      <div class="match-box">
+        <div><b>${m.team_a}</b> vs <b>${m.team_b}</b><br><small style="color:var(--muted);">${m.tournament_name || 'Friendly'} • ${m.match_date}</small></div>
+        <span class="badge fit" style="font-size:1rem;">${m.score_a} - ${m.score_b}</span>
+      </div>`).join("")
+    : "<p style='color:var(--muted);'>No completed matches yet.</p>";
+
+  document.getElementById("pubUpMatchesList").innerHTML = data.upcoming_matches.length
+    ? data.upcoming_matches.map(m => `
+      <div class="match-box">
+        <div><b>${m.team_a}</b> vs <b>${m.team_b}</b><br><small style="color:var(--muted);">${m.tournament_name || 'Fixture'}</small></div>
+        <span class="badge rec">${m.match_date}</span>
+      </div>`).join("")
+    : "<p style='color:var(--muted);'>No upcoming matches scheduled.</p>";
+
+  document.getElementById("pubPlayersTable").innerHTML = data.players.map(p => {
+    const cls = p.fitness_status === "Fit" ? "fit" : (p.fitness_status === "Recovering" ? "rec" : "inj");
+    return `<tr><td><b>#${p.jersey_no}</b></td><td><b>${p.name}</b></td><td>${p.position}</td><td>${p.age}</td><td><span class="badge ${cls}">${p.fitness_status}</span></td></tr>`;
+  }).join("");
+}
+
+async function doAdminLogin() {
+  const fd = new FormData();
+  fd.append("username", document.getElementById("adminUser").value);
+  fd.append("password", document.getElementById("adminPass").value);
+  const res = await fetch("/api/login", { method: "POST", body: fd });
+  if (res.ok) {
+    const data = await res.json();
+    document.getElementById("activeUserLabel").innerText = `Coach: ${data.username}`;
+    switchPortal("adminPortal");
+    refreshAdminAll();
+  } else {
+    document.getElementById("adminLoginErr").innerText = "Invalid Admin/Coach credentials.";
+  }
+}
+
+async function doPlayerLogin() {
+  const fd = new FormData();
+  fd.append("jersey_no", document.getElementById("pLoginJersey").value);
+  fd.append("password", document.getElementById("pLoginPass").value);
+  const res = await fetch("/api/player-login", { method: "POST", body: fd });
+  if (res.ok) {
+    const data = await res.json();
+    document.getElementById("activeUserLabel").innerText = `#${data.jersey_no} ${data.name}`;
+    switchPortal("playerPortal");
+    loadPlayerDashboard(data.player_id);
+  } else {
+    document.getElementById("playerLoginErr").innerText = "Invalid Jersey Number or Password.";
+  }
+}
+
+async function loadPlayerDashboard(pid) {
+  const res = await fetch(`/api/players/${pid}/dashboard`);
+  const d = await res.json();
+  document.getElementById("pDashHeader").innerText = `⚽ #${d.player.jersey_no} ${d.player.name} (${d.player.position})`;
+  document.getElementById("pDashAttDays").innerText = `${d.attendance.present_days} / ${d.attendance.total_sessions} Days`;
+  document.getElementById("pDashAttPct").innerText = `${d.attendance.percentage}% Attendance`;
+  document.getElementById("pDashFitStatus").innerText = d.fitness.latest.recovery_status;
+  document.getElementById("pDashFitDetail").innerText = `Stamina: ${d.fitness.latest.stamina_score}/100 | Injury: ${d.fitness.latest.injury_type}`;
+  document.getElementById("pDashRating").innerText = `${d.performance.rating} / 10`;
+  document.getElementById("pDashGoalsAssists").innerText = `Goals: ${d.performance.goals} | Assists: ${d.performance.assists} | Matches: ${d.performance.matches}`;
+
+  document.getElementById("pDashMatchBody").innerHTML = d.performance.history.map(m => `
+    <tr><td>${m.match_name}</td><td>${m.goals}</td><td>${m.assists}</td><td>${m.yellow_cards}/${m.red_cards}</td><td>${m.clean_sheet ? 'Yes' : 'No'}</td></tr>
+  `).join("") || "<tr><td colspan='5'>No match records yet.</td></tr>";
+
+  document.getElementById("pDashAttBody").innerHTML = d.attendance.logs.map(a => `
+    <tr><td>${a.session_type}</td><td>${a.att_date}</td><td>${a.att_time}</td><td><span class="badge fit">${a.status}</span></td></tr>
+  `).join("") || "<tr><td colspan='4'>No attendance logs yet.</td></tr>";
+}
+
+async function registerNewPlayer() {
+  const fd = new FormData();
+  fd.append("jersey_no", document.getElementById("regNewJersey").value);
+  fd.append("name", document.getElementById("regNewName").value);
+  fd.append("position", document.getElementById("regNewPos").value);
+  fd.append("age", document.getElementById("regNewAge").value);
+  fd.append("password", document.getElementById("regNewPass").value);
+  const res = await fetch("/api/players", { method: "POST", body: fd });
+  const data = await res.json();
+  document.getElementById("regNewMsg").innerText = data.message || data.detail;
+  loadPublicOverview();
+}
+
+function showAdminTab(id, btn) {
+  document.querySelectorAll("#adminPortal .section").forEach(s => s.classList.remove("active"));
+  document.querySelectorAll("nav.admin-nav button").forEach(b => b.classList.remove("active"));
   document.getElementById(id).classList.add("active");
   btn.classList.add("active");
-  refreshAll();
+  refreshAdminAll();
 }
 
 async function startCamera() {
@@ -969,7 +1281,7 @@ async function startCamera() {
     stream = await navigator.mediaDevices.getUserMedia({ video: true });
     document.getElementById("video").srcObject = stream;
   } catch (e) {
-    alert("Webcam access denied or unavailable: " + e.message);
+    alert("Webcam error: " + e.message);
   }
 }
 
@@ -1004,60 +1316,61 @@ async function captureAttendance() {
   const box = document.getElementById("scanResult");
   if (data.status === "marked") {
     box.style.color = "#10b981";
-    box.innerText = `âœ… Marked Present: ${data.player} at ${data.time} (${data.confidence})`;
+    box.innerText = `✅ Marked Present: ${data.player} at ${data.time} (${data.confidence})`;
   } else {
     box.style.color = "#f59e0b";
-    box.innerText = `âš ï¸ ${data.message}`;
+    box.innerText = `⚠️ ${data.message}`;
   }
 }
 
 async function loadPlayers() {
   const res = await fetch("/api/players");
   const players = await res.json();
-  const options = players.map(p => `<option value="${p.id}">#${p.jersey_no} ${p.name} (${p.position}) ${p.has_face ? 'ðŸ“·' : ''}</option>`).join("");
-  ["enrollPlayerSelect", "perfPlayerId", "fitPlayerId"].forEach(id => {
-    document.getElementById(id).innerHTML = options;
+  const options = players.map(p => `<option value="${p.id}">#${p.jersey_no} ${p.name} (${p.position}) ${p.has_face ? '📷' : ''}</option>`).join("");
+  ["enrollPlayerSelect", "perfPlayerId", "fitPlayerId", "coachInspectPlayer"].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.innerHTML = options;
   });
+  inspectPlayerByCoach();
 }
 
-async function registerPlayer() {
-  const fd = new FormData();
-  fd.append("jersey_no", document.getElementById("newJersey").value);
-  fd.append("name", document.getElementById("newName").value);
-  fd.append("position", document.getElementById("newPos").value);
-  fd.append("age", document.getElementById("newAge").value);
-  const res = await fetch("/api/players", { method: "POST", body: fd });
-  const data = await res.json();
-  document.getElementById("regPlayerMsg").innerText = data.message || data.detail;
-  loadPlayers();
+async function inspectPlayerByCoach() {
+  const pid = document.getElementById("coachInspectPlayer").value;
+  if (!pid) return;
+  const res = await fetch(`/api/players/${pid}/dashboard`);
+  const d = await res.json();
+  document.getElementById("coachInspectCard").innerHTML = `
+    <div style="background:#0f172a; padding:12px; border-radius:8px; border:1px solid var(--border);">
+      <small style="color:var(--muted);">Attendance</small><br>
+      <b style="font-size:1.2rem; color:var(--accent);">${d.attendance.present_days} / ${d.attendance.total_sessions} Days (${d.attendance.percentage}%)</b>
+    </div>
+    <div style="background:#0f172a; padding:12px; border-radius:8px; border:1px solid var(--border);">
+      <small style="color:var(--muted);">Condition & Fitness</small><br>
+      <b style="font-size:1.2rem;">${d.fitness.latest.recovery_status}</b> <small>(Stamina: ${d.fitness.latest.stamina_score})</small>
+    </div>
+    <div style="background:#0f172a; padding:12px; border-radius:8px; border:1px solid var(--border);">
+      <small style="color:var(--muted);">Game Performance</small><br>
+      <b style="font-size:1.2rem;">Rating: ${d.performance.rating}/10</b> <small>(G: ${d.performance.goals}, A: ${d.performance.assists})</small>
+    </div>
+  `;
 }
 
 async function loadAttendanceReport() {
-  const d = document.getElementById("filterDate").value;
-  const m = document.getElementById("filterMonth").value;
-  let url = "/api/attendance/report?";
-  if (d) url += `att_date=${d}&`;
-  if (m) url += `month=${m}`;
-  const res = await fetch(url);
+  const res = await fetch("/api/attendance/report");
   const data = await res.json();
-
   document.getElementById("attSummaryBody").innerHTML = data.summary.map(s => `
     <tr>
       <td>#${s.jersey_no}</td><td>${s.name}</td><td>${s.position}</td>
-      <td>${s.present}</td><td>${s.absent}</td><td>${s.total}</td>
+      <td>${s.present} Days</td><td>${s.absent}</td><td>${s.total}</td>
       <td><span class="badge ${s.percentage >= 75 ? 'fit' : 'inj'}">${s.percentage}%</span></td>
     </tr>
-  `).join("");
-
-  document.getElementById("attLogsBody").innerHTML = data.logs.map(l => `
-    <tr><td>#${l.jersey_no}</td><td>${l.name}</td><td>${l.session_type}</td><td>${l.att_date}</td><td>${l.att_time}</td><td>${l.status}</td></tr>
   `).join("");
 }
 
 async function submitPerformance() {
   const fd = new FormData();
   fd.append("player_id", document.getElementById("perfPlayerId").value);
-  fd.append("match_name", document.getElementById("perfMatch").value || "Club Friendly");
+  fd.append("match_name", document.getElementById("perfMatch").value || "Club Match");
   fd.append("goals", document.getElementById("perfGoals").value);
   fd.append("assists", document.getElementById("perfAssists").value);
   fd.append("yellow_cards", document.getElementById("perfYellow").value);
@@ -1072,10 +1385,10 @@ async function loadRankings() {
   const data = await res.json();
   const a = data.awards;
   document.getElementById("awardsGrid").innerHTML = `
-    <div class="card"><h3>âš½ Top Goal Scorer</h3><b>${a.top_scorer ? a.top_scorer.name + ' (' + a.top_scorer.goals + ' Goals)' : 'N/A'}</b></div>
-    <div class="card"><h3>ðŸŽ¯ Most Assists</h3><b>${a.most_assists ? a.most_assists.name + ' (' + a.most_assists.assists + ' Assists)' : 'N/A'}</b></div>
-    <div class="card"><h3>ðŸ§¤ Best Goalkeeper</h3><b>${a.best_goalkeeper ? a.best_goalkeeper.name + ' (' + a.best_goalkeeper.clean_sheets + ' CS)' : 'N/A'}</b></div>
-    <div class="card"><h3>ðŸ›¡ï¸ Best Defender</h3><b>${a.best_defender ? a.best_defender.name + ' (' + a.best_defender.clean_sheets + ' CS)' : 'N/A'}</b></div>
+    <div class="card"><h3>⚽ Top Scorer</h3><b>${a.top_scorer ? a.top_scorer.name + ' (' + a.top_scorer.goals + ')' : 'N/A'}</b></div>
+    <div class="card"><h3>🎯 Most Assists</h3><b>${a.most_assists ? a.most_assists.name + ' (' + a.most_assists.assists + ')' : 'N/A'}</b></div>
+    <div class="card"><h3>🧤 Best GK</h3><b>${a.best_goalkeeper ? a.best_goalkeeper.name + ' (' + a.best_goalkeeper.clean_sheets + ' CS)' : 'N/A'}</b></div>
+    <div class="card"><h3>🛡️ Best Defender</h3><b>${a.best_defender ? a.best_defender.name + ' (' + a.best_defender.clean_sheets + ' CS)' : 'N/A'}</b></div>
   `;
   document.getElementById("rankingBody").innerHTML = data.leaderboard.map((p, idx) => `
     <tr>
@@ -1136,7 +1449,7 @@ async function loadTournaments() {
 
   document.getElementById("tournamentContainer").innerHTML = tours.map(t => `
     <div class="card" style="margin-top:16px;">
-      <h3>ðŸ† ${t.name} â€” Season ${t.season}</h3>
+      <h3>🏆 ${t.name} — Season ${t.season}</h3>
       <h4>Points Table</h4>
       <table>
         <thead><tr><th>Team</th><th>P</th><th>W</th><th>D</th><th>L</th><th>GF</th><th>GA</th><th>GD</th><th>Pts</th></tr></thead>
@@ -1207,7 +1520,7 @@ async function loadAIPredictions() {
   }).join("");
 }
 
-function refreshAll() {
+function refreshAdminAll() {
   loadPlayers();
   loadAttendanceReport();
   loadRankings();
@@ -1216,6 +1529,9 @@ function refreshAll() {
   loadTournaments();
   loadAIPredictions();
 }
+
+// Load Public Home on startup
+loadPublicOverview();
 </script>
 </body>
 </html>
@@ -1226,4 +1542,4 @@ def index():
     return HTML_PAGE
 
 if __name__ == "__main__":
-    uvicorn.run(app, host="127.0.0.1", port=8000)
+    uvicorn.run(app, host="127.0.0.1", port=8001)
